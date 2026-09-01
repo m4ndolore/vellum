@@ -1,0 +1,15 @@
+services:
+  vellum:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      VELLUM_ACCESS_TOKEN: ${VELLUM_ACCESS_TOKEN:?set a strong access token}
+      VELLUM_ALLOWED_ORIGINS: ${VELLUM_ALLOWED_ORIGINS:-http://127.0.0.1:8787}
+      CF_AIG_URL: ${CF_AIG_URL}
+      CF_AIG_TOKEN: ${CF_AIG_TOKEN}
+      CF_AIG_BYOK_ALIAS: ${CF_AIG_BYOK_ALIAS:-anymouse}
+      WINGMAN_API: ${WINGMAN_API:-http://localhost:3033}
+    volumes:
+      - ${VELLUM_VAULT_HOST:-./notes}:/data/vault

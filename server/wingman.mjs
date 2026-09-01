@@ -1,0 +1,189 @@
+// Wingman proxy — surfaces an external Signal-insight pipeline inside Vellum.
+// Wingman serves a live REST API (set WINGMAN_API to its base URL); we proxy
+// it so the browser avoids CORS and
+// the host is configured in one place. Read-only for now (review/triage); the
+// Filtering remains client-side, while acknowledge/dismiss writes are passed
+// through to the source system. Snoozes are Vellum-local review state.
+//
+//   GET /api/wingman/status    -> { scheduler, ollama }
+//   GET /api/wingman/insights  -> [ {id, type, content, sourceSender, snippet,
+//                                    confidence, priority, status, detectedAt} ]
+//   GET /api/wingman/digest     -> { generatedAt, content(markdown), ... }
+
+import fs from "node:fs/promises";
+import path from "node:path";
+import { VAULT } from "./vault.mjs";
+
+const BASE = (process.env.WINGMAN_API || "http://localhost:3033").replace(/\/$/, "");
+const REVIEW_STATE = path.join(VAULT, ".vellum", "wingman-review.json");
+
+const ROUTES = {
+  "/api/wingman/status": "/api/advisor/status",
+  "/api/wingman/insights": "/api/advisor/insights",
+  "/api/wingman/digest": "/api/advisor/digests/latest",
+};
+
+export async function listReviewableInsights() {
+  const result = await upstreamRequest("/api/advisor/insights", "GET");
+  if (!result.ok) throw new Error(`wingman ${result.status}: ${result.text.slice(0, 200)}`);
+  const items = JSON.parse(result.text);
+  const snoozed = await readReviewState();
+  return items.filter((item) => !snoozed[item.id]);
+}
+
+export function selectNextInsight(items, cursor = "") {
+  const ranked = [...items].sort((a, b) => {
+    const priority = { high: 3, medium: 2, low: 1 };
+    return (priority[b.priority] || 0) - (priority[a.priority] || 0)
+      || Number(b.confidence || 0) - Number(a.confidence || 0)
+      || String(a.detectedAt || "").localeCompare(String(b.detectedAt || ""));
+  });
+  if (!ranked.length) return null;
+  const current = ranked.findIndex((item) => String(item.id) === String(cursor));
+  return ranked[current >= 0 ? (current + 1) % ranked.length : 0];
+}
+
+export async function decideInsight(id, decision, until) {
+  if (decision === "snooze") {
+    const snoozeUntil = new Date(until);
+    if (!Number.isFinite(snoozeUntil.getTime()) || snoozeUntil <= new Date()) {
+      throw Object.assign(new Error("future snooze time required"), { statusCode: 400 });
+    }
+    const state = await readReviewState();
+    state[id] = snoozeUntil.toISOString();
+    await writeReviewState(state);
+    return { ok: true, decision, until: state[id] };
+  }
+  if (!["acknowledge", "dismiss", "promote"].includes(decision)) {
+    throw Object.assign(new Error("decision must be acknowledge, dismiss, snooze, or promote"), { statusCode: 400 });
+  }
+  const method = decision === "dismiss" ? "DELETE" : "POST";
+  const suffix = decision === "dismiss" ? "" : "/acknowledge";
+  const result = await upstreamRequest(`/api/advisor/insights/${encodeURIComponent(id)}${suffix}`, method);
+  if (!result.ok) throw new Error(`wingman ${result.status}: ${result.text.slice(0, 200)}`);
+  await clearSnooze(id);
+  return { ok: true, decision };
+}
+
+export async function handleWingman(req, res, route, cors, readBody) {
+  if (route === "/api/wingman/summary" && req.method === "GET") {
+    try {
+      const items = await listReviewableInsights();
+      const snoozed = await readReviewState();
+      return json(res, cors, 200, {
+        pending: items.length,
+        highSignal: items.filter((item) => item.priority === "high" && Number(item.confidence) >= 0.8).length,
+        snoozed: Object.keys(snoozed).length,
+      });
+    } catch (error) {
+      return unavailable(res, cors, error);
+    }
+  }
+  if (route === "/api/wingman/snoozes" && req.method === "GET") {
+    return json(res, cors, 200, await readReviewState());
+  }
+
+  const action = route.match(/^\/api\/wingman\/insights\/([^/]+)\/(acknowledge|snooze)$/);
+  if (action && req.method === "POST") {
+    const id = decodeURIComponent(action[1]);
+    if (action[2] === "snooze") {
+      const body = JSON.parse((await readBody(req)) || "{}");
+      const until = new Date(body.until);
+      if (!Number.isFinite(until.getTime()) || until <= new Date()) {
+        return json(res, cors, 400, { error: "future snooze time required" });
+      }
+      const state = await readReviewState();
+      state[id] = until.toISOString();
+      await writeReviewState(state);
+      return json(res, cors, 200, { ok: true, until: state[id] });
+    }
+    try {
+      const result = await upstreamRequest(`/api/advisor/insights/${encodeURIComponent(id)}/acknowledge`, "POST");
+      if (result.ok) await clearSnooze(id);
+      return proxyResult(res, cors, result);
+    } catch (error) {
+      return unavailable(res, cors, error);
+    }
+  }
+
+  const dismiss = route.match(/^\/api\/wingman\/insights\/([^/]+)$/);
+  if (dismiss && req.method === "DELETE") {
+    const id = decodeURIComponent(dismiss[1]);
+    try {
+      const result = await upstreamRequest(`/api/advisor/insights/${encodeURIComponent(id)}`, "DELETE");
+      if (result.ok) await clearSnooze(id);
+      return proxyResult(res, cors, result);
+    } catch (error) {
+      return unavailable(res, cors, error);
+    }
+  }
+
+  const upstream = ROUTES[route];
+  if (!upstream) return false;
+  if (req.method !== "GET") return json(res, cors, 405, { error: "GET only" });
+  try {
+    return proxyResult(res, cors, await upstreamRequest(upstream, "GET"));
+  } catch (e) {
+    // Wingman unreachable / timeout — degrade gracefully so the UI can say so.
+    return unavailable(res, cors, e);
+  }
+  return true;
+}
+
+async function upstreamRequest(upstreamPath, method) {
+  const response = await fetch(`${BASE}${upstreamPath}`, {
+    method,
+    signal: AbortSignal.timeout(8000),
+  });
+  return { ok: response.ok, status: response.status, text: await response.text() };
+}
+
+function proxyResult(res, cors, result) {
+  cors(res).writeHead(result.ok ? 200 : 502, { "Content-Type": "application/json" });
+  res.end(
+    result.ok
+      ? result.text || JSON.stringify({ ok: true })
+      : JSON.stringify({ error: `wingman ${result.status}`, detail: result.text.slice(0, 200) }),
+  );
+  return true;
+}
+
+function unavailable(res, cors, error) {
+  return json(res, cors, 502, {
+    error: `wingman unreachable at ${BASE}: ${String(error?.message || error)}`,
+  });
+}
+
+function json(res, cors, status, body) {
+  cors(res).writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(body));
+  return true;
+}
+
+async function readReviewState() {
+  try {
+    const state = JSON.parse(await fs.readFile(REVIEW_STATE, "utf8"));
+    const now = Date.now();
+    return Object.fromEntries(
+      Object.entries(state).filter(([, until]) => new Date(until).getTime() > now),
+    );
+  } catch {
+    return {};
+  }
+}
+
+async function writeReviewState(state) {
+  await fs.mkdir(path.dirname(REVIEW_STATE), { recursive: true });
+  const temp = `${REVIEW_STATE}.${process.pid}.tmp`;
+  await fs.writeFile(temp, JSON.stringify(state, null, 2), "utf8");
+  await fs.rename(temp, REVIEW_STATE);
+}
+
+async function clearSnooze(id) {
+  const state = await readReviewState();
+  if (!(id in state)) return;
+  delete state[id];
+  await writeReviewState(state);
+}
+
+export { BASE as WINGMAN_BASE };

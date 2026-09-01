@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Vellum</title>
+
+    <!-- PWA: installable to the iOS home screen and the macOS Dock. iOS ignores
+         the manifest for install, so the apple-* tags below are load-bearing. -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="theme-color" content="#18181b" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Vellum" />
+    <link rel="apple-touch-icon" href="/icon-180.png" />
+
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header id="bar">
+      <button id="toggle-sidebar" class="icon-btn" title="Toggle vault (⌘B)">☰</button>
+      <button id="show-home" class="brand" title="Home">vellum</button>
+      <span id="doc-path" class="doc-path"></span>
+      <span class="grow"></span>
+      <label class="auto" title="Pause all AI requests.">
+        <input type="checkbox" id="ai-check" /> AI
+      </label>
+      <label class="auto" title="Ghost text: as you pause, the AI proposes an inline continuation. Tab to accept.">
+        <input type="checkbox" id="ghost-check" /> ghost
+      </label>
+      <label class="auto" title="Ambient: the AI drops occasional questions into the drawer as you write.">
+        <input type="checkbox" id="ambient-check" /> ambient
+      </label>
+      <label class="auto" title="Let AI retrieve related notes from this vault.">
+        <input type="checkbox" id="context-check" /> context
+      </label>
+      <label id="auto-toggle" class="auto" title="Auto mode: ⌘⏎ with no instruction asks the AI to open a question">
+        <input type="checkbox" id="auto-check" checked /> auto
+      </label>
+      <span class="hint"><kbd>⌘⏎</kbd> ask · <kbd>Tab</kbd> keep · <kbd>Esc</kbd> drop</span>
+      <button id="toggle-wingman" title="Wingman: review Signal insights">Wingman</button>
+      <button id="toggle-drawer" title="Toggle AI drawer">AI ⌘J</button>
+      <span id="status" class="status"></span>
+    </header>
+
+    <main id="split">
+      <aside id="sidebar">
+        <div class="side-head">
+          <strong>vault</strong>
+          <button id="new-note" class="icon-btn" title="New note">＋</button>
+        </div>
+        <input id="tree-filter" type="text" placeholder="filter notes…" />
+        <div id="tree"></div>
+        <div id="vault-root" class="vault-root"></div>
+      </aside>
+
+      <section id="editor-pane">
+        <div id="editor"></div>
+        <div id="wingman-panel" class="wingman-panel"></div>
+        <div id="dashboard" class="dashboard">
+          <div class="dash-head">
+            <div>
+              <div id="dash-day" class="dash-day muted"></div>
+              <h1>Today</h1>
+            </div>
+            <div class="dash-actions">
+              <button id="open-today">Open today</button>
+              <button id="dash-new">New note</button>
+            </div>
+          </div>
+          <form id="quick-capture" class="quick-capture">
+            <textarea id="capture-input" rows="3" placeholder="Capture a thought…"></textarea>
+            <button type="submit">Add to today</button>
+          </form>
+          <button id="dash-review" class="review-line">
+            <span>Wingman review</span>
+            <strong id="dash-signal-count">—</strong>
+          </button>
+          <div class="dash-recent">
+            <h2>Recent</h2>
+            <ul id="recent-list"></ul>
+          </div>
+        </div>
+      </section>
+
+      <aside id="drawer">
+        <div class="drawer-head">
+          <div>
+            <strong>AI · thinking partner</strong>
+            <small>reads the sheet, answers alongside — never edits it</small>
+          </div>
+          <button id="new-convo" class="icon-btn" title="New conversation">⟲</button>
+        </div>
+        <div id="chat-log"></div>
+        <form id="chat-form">
+          <textarea id="chat-input" rows="2" placeholder="Ask about the sheet… (Enter to send)"></textarea>
+        </form>
+      </aside>
+    </main>
+
+    <div id="auth-gate" class="auth-gate" hidden>
+      <form id="auth-form" class="auth-dialog">
+        <strong>Unlock Vellum</strong>
+        <input id="auth-token" type="password" autocomplete="current-password" placeholder="Access token" />
+        <button type="submit">Unlock</button>
+      </form>
+    </div>
+
+    <dialog id="command-menu" class="command-menu">
+      <button data-command="capture">Capture</button>
+      <button data-command="today">Open today</button>
+      <button data-command="find">Find note</button>
+      <button data-command="review">Review signals</button>
+      <button data-command="metrics">AI stats</button>
+      <button data-command="new">New note</button>
+    </dialog>
+
+    <dialog id="metrics-dialog" class="metrics-dialog">
+      <div class="dialog-head"><strong>AI stats</strong><button id="close-metrics" class="icon-btn" title="Close">×</button></div>
+      <div id="metrics-content"></div>
+      <button id="clear-metrics">Clear local stats</button>
+    </dialog>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
