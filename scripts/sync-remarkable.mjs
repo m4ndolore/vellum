@@ -5,9 +5,11 @@
 //   1. Stock-notes pages — every new/changed xochitl page thumbnail is
 //      transcribed through the existing /api/handwriting intake and written
 //      under raw/handwriting/ (the KB auto-sync pipeline takes it from there).
-//   2. Riddle diary dialogues — new (transcript, reply) turns from the
-//      tablet's /home/root/riddle-data/memories/index.tsv are appended as
-//      dated dialogue notes under raw/handwriting/. No server needed.
+//   2. Pad dialogues — new (transcript, reply) turns from g-pad's
+//      /home/root/g-pad-data/memories/index.tsv (and, until it is gone, the
+//      retired riddle's /home/root/riddle-data/memories/index.tsv) are
+//      appended as dated dialogue notes under raw/handwriting/. No server
+//      needed.
 //
 // Safe to run on a timer: exits quietly when the tablet is unreachable, and
 // the FIRST run only baselines (records what exists, ingests nothing) so a
@@ -22,21 +24,28 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
-const VAULT = process.env.VELLUM_VAULT || path.join(process.env.HOME || ".", "vault");
+const VAULT = process.env.VELLUM_VAULT || path.join(process.env.HOME || ".", "notes");
 const VELLUM_URL = (process.env.VELLUM_URL || "http://127.0.0.1:8787").replace(/\/$/, "");
 // Reachability: tries each host in order — USB first, then Wi-Fi. Add a
 // `Host rm2-wifi` entry to ~/.ssh/config (the tablet's LAN IP, same key) and
 // the sync goes cordless whenever the tablet is awake on Wi-Fi.
 const HOSTS = (process.env.RM2_HOSTS || "rm2,rm2-wifi").split(",").map((h) => h.trim());
 let HOST = null;
-// RM2_SSH_CONFIG points ssh and scp at a config file this job owns, for hosts
-// where ~/.ssh/config is not writable (e.g. a read-only, tool-managed config).
-// Empty by default: ssh falls back to ~/.ssh/config.
+// RM2_SSH_CONFIG points ssh and scp at a config file this job owns. On a host
+// managed by home-manager ~/.ssh/config is a symlink into the read-only Nix store (home-manager), so the
+// host entry cannot live there. Empty by default: the laptop uses ~/.ssh/config.
 const SSH_CONFIG = process.env.RM2_SSH_CONFIG || "";
 const sshConfigArgs = SSH_CONFIG ? ["-F", SSH_CONFIG] : [];
 const sshArgs = (host = HOST) => [...sshConfigArgs, "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", host];
 const XOCHITL = "/home/root/.local/share/remarkable/xochitl";
-const MEMORIES = "/home/root/riddle-data/memories/index.tsv";
+// Each memory file keeps its own line count in state.dialogueLinesByPath, so
+// reading a second file never skips or replays the first. The legacy single
+// counter (state.dialogueLines) belonged to the riddle file.
+const RIDDLE_MEMORIES = "/home/root/riddle-data/memories/index.tsv";
+const MEMORY_SOURCES = [
+  { path: "/home/root/g-pad-data/memories/index.tsv", label: "g-pad (reMarkable 2)" },
+  { path: RIDDLE_MEMORIES, label: "riddle (reMarkable 2)" },
+];
 const IMAGES_DIR = path.join(VAULT, ".vellum", "handwriting-images");
 const STATE_PATH = path.join(VAULT, ".vellum", "rm2-sync-state.json");
 const RAW_DIR = path.join(VAULT, "raw", "handwriting");
@@ -168,30 +177,47 @@ async function serverUp() {
   }
 }
 
-// ---- source 2: riddle diary dialogues ------------------------------------
+// ---- source 2: pad diary dialogues ---------------------------------------
 
 async function syncDialogues(state) {
+  state.dialogueLinesByPath ||= {};
+  if (state.dialogueLines && !(RIDDLE_MEMORIES in state.dialogueLinesByPath)) {
+    state.dialogueLinesByPath[RIDDLE_MEMORIES] = state.dialogueLines;
+  }
+  delete state.dialogueLines;
+  for (const source of MEMORY_SOURCES) await syncDialogueFile(state, source);
+}
+
+async function syncDialogueFile(state, { path: tsvPath, label }) {
   let tsv;
   try {
-    const { stdout } = await exec("ssh", [...sshArgs(), `cat ${MEMORIES} 2>/dev/null`], { timeout: 15000 });
+    const { stdout } = await exec("ssh", [...sshArgs(), `cat ${tsvPath} 2>/dev/null`], { timeout: 15000 });
     tsv = stdout;
   } catch {
     return;
   }
   const lines = tsv.split("\n").filter(Boolean);
-  const seen = state.dialogueLines || 0;
+  if (!lines.length) return;
+  const seen = state.dialogueLinesByPath[tsvPath] || 0;
+  // The pad rewrites index.tsv when it prunes memories; a shorter file means
+  // the count no longer lines up, so start over from its current end.
+  if (lines.length < seen) {
+    console.log(`rm2-sync: ${tsvPath} shrank (${seen} -> ${lines.length}); rebaselining`);
+    state.dialogueLinesByPath[tsvPath] = lines.length;
+    return;
+  }
   const fresh = lines.slice(seen);
   if (!fresh.length) {
-    console.log("rm2-sync: no new dialogue turns");
+    console.log(`rm2-sync: no new dialogue turns in ${tsvPath}`);
     return;
   }
   if (dryRun) {
-    console.log(`rm2-sync: would import ${fresh.length} dialogue turn(s)`);
+    console.log(`rm2-sync: would import ${fresh.length} dialogue turn(s) from ${tsvPath}`);
     return;
   }
   await fs.mkdir(RAW_DIR, { recursive: true });
   for (const line of fresh) {
-    const [id, transcript, reply] = line.split("\t").map(unescapeTsv);
+    const [id, transcript = "", reply = ""] = line.split("\t").map(unescapeTsv);
     const when = Number(id);
     if (!when) continue;
     const day = dateOf(when);
@@ -203,22 +229,22 @@ async function syncDialogues(state) {
     const header = exists ? "" : [
       "---",
       "type: diary-dialogue",
-      "source: riddle (reMarkable 2)",
+      `source: ${label}`,
       `date: ${day}`,
       "---",
       "",
       `# Diary dialogue — ${day}`,
       "",
     ].join("\n");
-    // riddle sometimes logs a reply against an empty transcript (handwriting
+    // The pad sometimes logs a reply against an empty transcript (handwriting
     // that never made it through recognition). Say so, rather than leaving a
     // reply hanging under a blank line as if the question were lost here.
     const asked = transcript.trim() || "_(no transcript recorded on the tablet)_";
     const entry = `${header}## ${time}\n\n${asked}\n\n**The Partner:** ${reply.trim()}\n\n`;
     await fs.appendFile(file, entry);
   }
-  state.dialogueLines = lines.length;
-  console.log(`rm2-sync: imported ${fresh.length} dialogue turn(s)`);
+  state.dialogueLinesByPath[tsvPath] = lines.length;
+  console.log(`rm2-sync: imported ${fresh.length} dialogue turn(s) from ${tsvPath}`);
 }
 
 function unescapeTsv(s) {
@@ -236,9 +262,9 @@ function unescapeTsv(s) {
 
 async function loadState() {
   try {
-    return { pages: {}, dialogueLines: 0, ...JSON.parse(await fs.readFile(STATE_PATH, "utf8")) };
+    return { pages: {}, dialogueLinesByPath: {}, ...JSON.parse(await fs.readFile(STATE_PATH, "utf8")) };
   } catch {
-    return { pages: {}, dialogueLines: 0, baselinedAt: null };
+    return { pages: {}, dialogueLinesByPath: {}, baselinedAt: null };
   }
 }
 

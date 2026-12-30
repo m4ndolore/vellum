@@ -20,7 +20,8 @@ import http from "node:http";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ensureVault, handleVault, VAULT } from "./vault.mjs";
+import { ensureVault, handleVault, POLICY, RENAMER, VAULT } from "./vault.mjs";
+import { WriteRefused } from "./write-policy.mjs";
 import {
   decideInsight,
   handleWingman,
@@ -28,7 +29,7 @@ import {
   selectNextInsight,
   WINGMAN_BASE,
 } from "./wingman.mjs";
-import { createRetriever } from "./retrieval.mjs";
+import { aiExcludes, aiIncludes, createRetriever } from "./retrieval.mjs";
 import { parseHandwriting, storeHandwriting } from "./handwriting.mjs";
 import { DeviceError, handleDeviceRequest } from "./device.mjs";
 import {
@@ -36,6 +37,7 @@ import {
   originAllowed,
   authorized,
   authorizedDevice,
+  rawPathSafe,
   applyCors,
   readBody as readRequestBody,
 } from "./security.mjs";
@@ -93,8 +95,13 @@ const backend = await makeBackend(PROVIDER);
 await ensureVault();
 console.error(`ai: vault ${VAULT}`);
 console.error(`ai: wingman ${WINGMAN_BASE}`);
+console.error(`ai: writable ${POLICY.writable.join(", ")}; wiki edits become corrections in ${POLICY.correctionsDir}`);
+console.error(`ai: retrieval indexes ${aiIncludes()?.join(", ") || "the whole vault"}; excludes ${aiExcludes().join(", ") || "(nothing)"}`);
+if (POLICY.ingestTrigger) console.error(`ai: ingest trigger set for direct corrections`);
+if (RENAMER.command) console.error(`ai: wiki rename command set`);
 
 const server = http.createServer(async (req, res) => {
+  if (!rawPathSafe(req.url)) return send(res, 400, { error: "bad path" });
   if (!originAllowed(req, SECURITY)) return send(res, 403, { error: "origin not allowed" });
   applyCors(req, res, SECURITY);
   if (req.method === "OPTIONS") return res.writeHead(204).end();
@@ -157,7 +164,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   // Vault file API (GET/PUT/POST) — documents as real .md files.
-  if (route === "/api/files" || route === "/api/file") {
+  if (route === "/api/files" || route === "/api/file" || route === "/api/wiki/rename") {
     const handled = await handleVault(req, res, route, u.searchParams, readBody, cors);
     if (handled) return;
     return send(res, 405, { error: "method not allowed" });
@@ -188,7 +195,9 @@ const server = http.createServer(async (req, res) => {
     return send(res, 404, { error: "unknown route" });
   } catch (e) {
     console.error("ai: error", e);
-    if (!res.headersSent) send(res, 500, { error: String(e?.message || e) });
+    // A write-policy refusal (handwriting into a read-only or escaping folder)
+    // carries its own status, 403 in that case.
+    if (!res.headersSent) send(res, e instanceof WriteRefused ? e.statusCode : 500, { error: String(e?.message || e) });
     else res.end();
   }
 });

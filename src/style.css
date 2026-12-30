@@ -94,6 +94,31 @@ kbd {
 #editor-pane { flex: 1; min-width: 0; position: relative; }
 #editor { height: 100%; }
 
+/* Page bar: wiki pages save as corrections, other pages outside the writable
+   folders are read-only. It sits over the bottom of the editor, which already
+   pads 40vh below the text, so it never hides the last line. */
+.page-bar {
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 5;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem;
+  padding: 0.5rem 1rem calc(0.5rem + env(safe-area-inset-bottom));
+  background: #f6f6f4; border-top: 1px solid var(--line);
+  font-size: 12.5px; color: var(--muted);
+}
+.page-bar[hidden], .page-bar [hidden] { display: none; }
+.page-bar span { flex: 1 1 18rem; min-width: 0; }
+.page-bar input {
+  font: inherit; flex: 1 1 12rem; min-width: 0; padding: 4px 8px;
+  border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--ink);
+}
+.page-bar button {
+  font: inherit; border: 1px solid var(--line); background: #fff; color: var(--ink);
+  border-radius: 7px; padding: 4px 10px; cursor: pointer;
+}
+.page-bar button:hover { background: #efefec; }
+.page-bar.direct { background: #fff7ed; border-top-color: #fdba74; color: #9a3412; }
+#bar .doc-path[data-mode="wiki"] { color: var(--ai); }
+#bar .doc-path[data-mode="readonly"] { font-style: italic; }
+
 /* Ghost text: dim inline preview of the AI's continuation (Tab to accept). */
 .cm-ghost { color: #b7b3ae; font-style: italic; }
 
@@ -201,6 +226,9 @@ kbd {
   margin-bottom: 1.5rem; text-align: left;
 }
 .review-line:hover, .quick-capture button:hover { background: #f6f6f4; }
+.capture-result { grid-column: 1 / -1; margin: 0; font-size: 13px; }
+.capture-result a { color: var(--ai); text-decoration: none; }
+.capture-result a:hover { text-decoration: underline; }
 .review-line strong { font-variant-numeric: tabular-nums; }
 .dash-recent h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
 .dash-recent ul { list-style: none; padding: 0; }
@@ -223,6 +251,19 @@ kbd {
   border-radius: 8px; padding: 1rem; box-shadow: 0 16px 48px rgba(0, 0, 0, 0.2);
 }
 .metrics-dialog::backdrop { background: rgba(0, 0, 0, 0.16); }
+.draft-dialog {
+  width: min(420px, calc(100vw - 2rem)); border: 1px solid var(--line);
+  border-radius: 8px; padding: 1rem; box-shadow: 0 16px 48px rgba(0, 0, 0, 0.2);
+}
+.draft-dialog::backdrop { background: rgba(0, 0, 0, 0.16); }
+.draft-dialog p { font-size: 14px; margin: 0.5rem 0 1rem; }
+.draft-actions { display: grid; gap: 0.4rem; }
+.draft-actions button {
+  font: inherit; font-size: 14px; border: 1px solid var(--line); background: #fff;
+  border-radius: 7px; padding: 0.6rem 0.8rem; text-align: left; cursor: pointer;
+}
+.draft-actions button:hover { background: #f6f6f4; }
+.draft-actions .danger { color: #b42318; }
 .dialog-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.8rem; }
 .metric-row {
   display: grid; grid-template-columns: 1fr repeat(3, minmax(60px, auto)); gap: 0.75rem;
@@ -266,6 +307,7 @@ kbd {
 .wm-badge.question { background: #eaf2ff; color: #2b6cb0; }
 .wm-badge.action { background: #eafaf0; color: #2f855a; }
 .wm-badge.activity { background: #f4f0fb; color: #6b46c1; }
+.wm-badge.opportunity { background: #fff4e5; color: #b7600a; }
 .wm-conf { font-variant-numeric: tabular-nums; color: var(--muted); }
 .wm-sender { color: var(--ink); font-weight: 600; }
 .wm-content { font-size: 14px; line-height: 1.5; }

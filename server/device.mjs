@@ -1,6 +1,15 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import {
+  assertWritableTarget,
+  classifyWrite,
+  createWritePolicy,
+  writeCorrection,
+  WriteRefused,
+} from "./write-policy.mjs";
+
+export const WINGMAN_PROMOTE_DIR = "raw/inbox/wingman";
 
 const MIME_EXTENSIONS = {
   "image/png": "png",
@@ -13,6 +22,15 @@ const CAPTURE_SYSTEM = `Transcribe this handwritten reMarkable page into faithfu
 Preserve headings, lists, checkboxes, names, dates, arrows, and the writer's wording. Do not summarize, answer, embellish, or silently correct the ideas. Mark unreadable text as [unclear]. Output markdown only, with no preamble or code fence.`;
 
 const QUESTION_SYSTEM = `Answer the handwritten question using the supplied Vellum vault excerpts. Be concise and concrete. Cite supporting notes as [[path/to/note]] without the .md extension. Say when the vault does not contain enough evidence. Do not claim a source supports something it does not.`;
+
+const ANNOTATE_SYSTEM = `The image is one page of a personal note, printed in type, with the writer's own pen marks on and around it: insertions, strikethroughs, margin comments, arrows, instructions. The note's full current markdown body is supplied as text.
+
+Revise the note to carry out exactly what the ink asks — insert what it adds where it points, remove what it strikes, and work a margin comment into the note as content (or follow it, when it is clearly an instruction). Change nothing the ink does not touch, on this page or any other. Keep the writer's voice, structure, and markdown. If the ink is illegible or asks nothing, say so in the summary and return the body unchanged.
+
+Reply in exactly this shape, with no code fence:
+SUMMARY: one or two sentences saying what the marks asked and what changed.
+---
+the complete revised markdown body, first line to last.`;
 
 const TUTOR_SYSTEM = `You are the voice of a children's writing tablet. The user message carries the lesson protocol for this page — follow it exactly, especially any required leading word. Honest marking is kindness: when the lesson states the correct answer, read the ink first, then compare what it actually says against that answer — different ink is never YES, however neat. Warmth goes in the sentence, never in the verdict. You perceive only pen ink on paper; never mention pictures, images, models, or cameras.`;
 
@@ -91,13 +109,20 @@ export async function storeDeviceCapture(root, parsed, markdown, options = {}) {
   if (existing) return { ...existing, duplicate: true };
 
   const extension = MIME_EXTENSIONS[parsed.mimeType];
-  const assetRelative = `.vellum/remarkable/${imageHash}.${extension}`;
   const date = parsed.capturedAt.toISOString().slice(0, 10).replaceAll("-", "/");
   const stamp = parsed.capturedAt.toISOString().replace(/[:.]/g, "-");
   const noteDir = String(options.noteDir || "raw/remarkable").replace(/^\/+|\/+$/g, "");
+  // The page image sits next to its notes under raw/, so it is committed with
+  // them and source_image resolves from the vault root. Older captures cite
+  // .vellum/remarkable/; those files stay where they are and still resolve.
+  const assetRelative = `${noteDir}/images/${imageHash}.${extension}`;
   const relativePath = `${noteDir}/${date}/${stamp}-${imageHash.slice(0, 10)}.md`;
-  const assetPath = resolveIn(root, assetRelative);
-  const notePath = resolveIn(root, relativePath);
+  // Both files go through the write policy before any folder is made, so a
+  // symlink inside raw/ cannot carry a capture into wiki/ or out of the vault,
+  // and a capture folder outside VELLUM_WRITABLE is refused.
+  const policy = options.policy || createWritePolicy();
+  const assetPath = await assertDeviceWrite(root, assetRelative, policy);
+  const notePath = await assertDeviceWrite(root, relativePath, policy);
   await Promise.all([
     fs.mkdir(path.dirname(assetPath), { recursive: true }),
     fs.mkdir(path.dirname(notePath), { recursive: true }),
@@ -173,6 +198,22 @@ export async function handleDeviceRequest(req, res, route, body, deps) {
     return json(res, 200, { ...result, path: promotedPath });
   }
 
+  // Markup on a printed note comes back as ink: propose a revision, then
+  // apply or discard it on the writer's say-so. Applying reindexes the vault
+  // so the whole brain sees the change.
+  if (route === "/api/device/v1/annotate") {
+    const parsed = parseDeviceImage(body);
+    const result = await proposeAnnotation(deps.vault, deps.backend, parsed, String(body?.path || "").trim());
+    return json(res, result.duplicate ? 200 : 201, result);
+  }
+
+  const annotateDecision = route.match(/^\/api\/device\/v1\/annotate\/([^/]+)\/decision$/);
+  if (annotateDecision) {
+    const result = await decideAnnotation(deps.vault, decodeURIComponent(annotateDecision[1]), String(body?.decision || ""));
+    if (result.applied) deps.retriever.invalidate();
+    return json(res, 200, result);
+  }
+
   if (route === "/api/device/v1/captures") {
     const parsed = parseDeviceImage(body);
     const replay = await findCaptureReceipt(deps.vault, parsed);
@@ -225,14 +266,16 @@ export async function handleDeviceRequest(req, res, route, body, deps) {
   return false;
 }
 
-export async function promoteWingmanInsight(root, item) {
+export async function promoteWingmanInsight(root, item, policy = createWritePolicy()) {
   const id = cleanIdentifier(item?.id);
   if (!id) throw new DeviceError(400, "Wingman insight id required");
   const detected = new Date(item.detectedAt || Date.now());
   const date = Number.isFinite(detected.getTime()) ? detected.toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10);
   const key = crypto.createHash("sha256").update(id).digest("hex").slice(0, 10);
-  const relativePath = `inbox/wingman/${date}-${key}.md`;
-  const filePath = resolveIn(root, relativePath);
+  // Under raw/ so the promotion is a committed source note, not a stray file
+  // at the vault root. Earlier promotions in inbox/wingman/ are left in place.
+  const relativePath = `${WINGMAN_PROMOTE_DIR}/${date}-${key}.md`;
+  const filePath = await assertDeviceWrite(root, relativePath, policy);
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const content = [
     "---",
@@ -454,10 +497,33 @@ export async function listDeviceNotes(root, { prefix = "", limit = NOTE_LIST_LIM
   const found = [];
   await walkNotes(base, cleanPrefix, found, new Set(), roots);
 
+  // Immediate subfolders, derived from the walk itself rather than a second
+  // readdir: the walk already enforced every symlink rule, so a folder shows
+  // up exactly when it holds at least one readable note — an empty folder is
+  // a dead end on the pad and never appears, and a planted symlink cannot
+  // leak even a directory name. Name-sorted: navigation reads like a shelf.
+  const under = cleanPrefix ? `${cleanPrefix}/` : "";
+  const dirMap = new Map();
+  for (const item of found) {
+    const rest = item.path.slice(under.length);
+    const slash = rest.indexOf("/");
+    if (slash === -1) continue;
+    const name = rest.slice(0, slash);
+    const dir = dirMap.get(name) || { path: under + name, name, count: 0 };
+    dir.count += 1;
+    dirMap.set(name, dir);
+  }
+  const dirs = [...dirMap.values()].sort((a, b) => a.name.localeCompare(b.name));
+
+  // Only the shelf itself lists as notes: the walk's deeper files sit behind
+  // their folder rows, each wearing a count. A flat recursive flood is what
+  // made the drawer unreadable.
+  const shelf = found.filter((item) => !item.path.slice(under.length).includes("/"));
+
   // Newest first: the pad shows a bounded page, so the most recent work has to
   // be the part that survives the bound.
-  found.sort((a, b) => b.mtime - a.mtime);
-  const bounded = found.slice(0, Math.max(1, Math.min(NOTE_LIST_LIMIT, limit)));
+  shelf.sort((a, b) => b.mtime - a.mtime);
+  const bounded = shelf.slice(0, Math.max(1, Math.min(NOTE_LIST_LIMIT, limit)));
 
   const notes = [];
   for (const item of bounded) {
@@ -468,8 +534,9 @@ export async function listDeviceNotes(root, { prefix = "", limit = NOTE_LIST_LIM
     const body = stripFrontmatter(await fs.readFile(real, "utf8").catch(() => ""));
     notes.push({ path: item.path, title: titleOf(body, item.path), mtime: item.mtime });
   }
-  // `total` is what the pad needs to say how many it left off the page.
-  return { notes, total: found.length };
+  // `shelf` is what the pad needs to say how many of this shelf's notes the
+  // bound left off; `total` stays the whole walk for any older reader.
+  return { notes, total: found.length, shelf: shelf.length, dirs };
 }
 
 export async function readDeviceNote(root, relative) {
@@ -479,4 +546,163 @@ export async function readDeviceNote(root, relative) {
   const raw = await fs.readFile(absolute, "utf8");
   const text = stripFrontmatter(raw).trim();
   return { path: relative, title: titleOf(text, relative), text };
+}
+
+// --- Annotating a note from the tablet --------------------------------------
+//
+// The pad shows a note in type; the writer marks it up in ink and sends the
+// page back. That is a PROPOSAL, not an edit: the model reads the marks
+// against the current body and drafts a revision, the draft waits under
+// .vellum/proposals/, and only the writer's tick on the pad applies it. The
+// vault is the shared brain — an applied revision reindexes it, so every
+// reader (human or agent) sees the change on their next look.
+
+// The leading fenced block, kept verbatim — provenance must survive a body
+// revision — or the empty string when a note never had one.
+function frontmatterOf(markdown) {
+  const text = String(markdown || "");
+  if (!text.startsWith("---")) return "";
+  const end = text.indexOf("\n---", 3);
+  if (end === -1) return "";
+  const after = text.indexOf("\n", end + 1);
+  return after === -1 ? `${text}\n` : text.slice(0, after + 1);
+}
+
+function sha256(value) {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+async function atomicText(filePath, contents) {
+  const temp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  await fs.writeFile(temp, contents, "utf8");
+  await fs.rename(temp, filePath);
+}
+
+function proposalPathFor(root, id) {
+  return resolveIn(root, `.vellum/proposals/${id}.json`);
+}
+
+/// The model must return a summary and a complete revision, or the proposal
+/// is no proposal at all — a 502 here beats a mangled note later.
+export function parseAnnotateReply(output) {
+  const text = cleanMarkdown(output);
+  const match = text.match(/^\s*SUMMARY:\s*([\s\S]*?)\n\s*---\s*(?:\n([\s\S]*))?$/);
+  if (!match) throw new DeviceError(502, "the AI reply did not carry a summary and a revision");
+  const summary = match[1].trim().replace(/\s+/g, " ");
+  const revised = (match[2] || "").trim();
+  if (!summary || !revised) throw new DeviceError(502, "the AI proposed an empty revision");
+  return { summary, revised };
+}
+
+// The write policy as the device sees it: a refusal becomes a DeviceError with
+// the same status, so the pad hears 403 for a read-only note.
+async function assertDeviceWrite(root, relative, policy) {
+  try {
+    return await assertWritableTarget(root, relative, policy);
+  } catch (error) {
+    if (error instanceof WriteRefused) throw new DeviceError(error.statusCode, error.message);
+    throw error;
+  }
+}
+
+async function classifyDeviceWrite(root, relative, policy) {
+  try {
+    return await classifyWrite(root, relative, policy);
+  } catch (error) {
+    if (error instanceof WriteRefused) throw new DeviceError(error.statusCode, error.message);
+    throw error;
+  }
+}
+
+export async function proposeAnnotation(root, backend, parsed, relative, policy = createWritePolicy()) {
+  if (!String(relative || "").trim()) throw new DeviceError(400, "path required");
+  assertMarkdown(relative);
+  const absolute = await resolveReadable(root, relative);
+  // Refuse before paying for a vision call: only a writable note or a wiki
+  // page (which becomes a correction) can take an applied revision.
+  await classifyDeviceWrite(root, relative, policy);
+  const raw = await fs.readFile(absolute, "utf8");
+
+  // Same id for the same request: a retry on flaky Wi-Fi returns the waiting
+  // proposal instead of paying for a second vision call.
+  const id = sha256(parsed.requestId || parsed.image).slice(0, 16);
+  const pending = await readJson(proposalPathFor(root, id));
+  if (pending && pending.path === relative) {
+    return { id, path: relative, summary: pending.summary, duplicate: true };
+  }
+
+  const current = stripFrontmatter(raw).trim();
+  const output = await collect(backend, ANNOTATE_SYSTEM, [{
+    role: "user",
+    content: [
+      { type: "text", text: `NOTE: ${relative}\n\nCURRENT BODY:\n${current}` },
+      { type: "image", mediaType: parsed.mimeType, data: parsed.image.toString("base64") },
+    ],
+  }], 4000, process.env.VELLUM_ANNOTATE_MODEL);
+  const { summary, revised } = parseAnnotateReply(output);
+
+  const record = {
+    id,
+    path: relative,
+    summary,
+    revised,
+    baseSha256: sha256(raw),
+    // The frontmatter the markup was made against, so a correction filed at
+    // the tick pairs the revised body with the head it was revised under.
+    baseFrontmatter: frontmatterOf(raw),
+    createdAt: new Date().toISOString(),
+  };
+  const proposalPath = proposalPathFor(root, id);
+  await fs.mkdir(path.dirname(proposalPath), { recursive: true });
+  await atomicJson(proposalPath, record);
+  return { id, path: relative, summary, duplicate: false };
+}
+
+export async function decideAnnotation(root, id, decision, policy = createWritePolicy()) {
+  const cleanId = cleanIdentifier(id);
+  if (!cleanId) throw new DeviceError(400, "proposal id required");
+  const proposalPath = proposalPathFor(root, cleanId);
+  const proposal = await readJson(proposalPath);
+  if (!proposal) throw new DeviceError(404, "proposal not found");
+
+  if (decision === "discard") {
+    await fs.rm(proposalPath, { force: true });
+    return { id: cleanId, path: proposal.path, applied: false, result: "discarded" };
+  }
+  if (decision !== "apply") throw new DeviceError(400, "decision must be apply or discard");
+
+  const target = await classifyDeviceWrite(root, proposal.path, policy);
+  const absolute = await resolveReadable(root, proposal.path);
+  const raw = await fs.readFile(absolute, "utf8");
+
+  // A wiki page is synthesis: the tick files the revision as a correction for
+  // the next ingest and leaves the page alone. The base is the page as the
+  // markup read it; if ingest moved it since, the correction records both.
+  if (target.kind === "wiki") {
+    const correction = await writeCorrection(root, policy, {
+      target: target.rel,
+      proposed: `${typeof proposal.baseFrontmatter === "string" ? proposal.baseFrontmatter : frontmatterOf(raw)}${cleanMarkdown(proposal.revised)}\n`,
+      baseHash: proposal.baseSha256,
+      mode: "suggest",
+      note: `From reMarkable markup: ${proposal.summary}`,
+    });
+    await fs.rm(proposalPath, { force: true });
+    return { id: cleanId, path: proposal.path, applied: false, result: "correction", saved: "correction", correction: correction.path };
+  }
+
+  // The tick means "apply what I marked up" — a note that moved underneath
+  // the proposal gets a refusal, not a silent overwrite of the newer text.
+  if (sha256(raw) !== proposal.baseSha256) {
+    throw new DeviceError(409, "the note changed since the markup was read");
+  }
+
+  // What stood before survives next to the proposal machinery, so an applied
+  // revision is regrettable at worst, never irreversible.
+  const backupPath = resolveIn(root, `.vellum/annotate-backups/${cleanId}.md`);
+  await fs.mkdir(path.dirname(backupPath), { recursive: true });
+  await writeOnce(backupPath, raw);
+
+  await atomicText(absolute, `${frontmatterOf(raw)}${cleanMarkdown(proposal.revised)}\n`);
+  await fs.rm(proposalPath, { force: true });
+  return { id: cleanId, path: proposal.path, applied: true, result: "applied" };
 }

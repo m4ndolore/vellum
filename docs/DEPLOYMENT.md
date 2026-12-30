@@ -47,7 +47,9 @@ Build `Dockerfile` or start from `compose.example.yaml`. The deployment needs:
 - HTTPS at the load balancer or reverse proxy.
 - `VELLUM_ACCESS_TOKEN` and AI credentials from the CSP secret manager.
 - Backups or Git synchronization for `/data/vault`.
-- Network reachability to `WINGMAN_API` if the Wingman surface is enabled.
+- Network reachability to `WINGMAN_API` if the Wingman surface is enabled, and
+  `WINGMAN_VELLUM_TOKEN` set to the value Wingman has under the same name.
+  Vellum sends the token only to a loopback or https `WINGMAN_API`.
 
 Stateless/serverless instances without a persistent POSIX mount are not a fit
 for the current storage adapter. On those platforms, add an object-store or Git
@@ -72,8 +74,9 @@ npm run ingest:handwriting -- wingman-review.pdf "Wingman review" --review
 
 The vision model writes reviewable Markdown under `VELLUM_HANDWRITING_DIR`
 (default `raw/handwriting`, or `raw/remarkable-review` with `--review`) and
-retains each source page image under the hidden
-`.vellum/handwriting-images` directory. Use a vision-capable OpenRouter or
+retains each source page image beside the notes in `<VELLUM_HANDWRITING_DIR>/images/`,
+so the notes repo commits it. Notes made before that cite the hidden
+`.vellum/handwriting-images` directory, which is left in place. Use a vision-capable OpenRouter or
 Anthropic model; the Anymouse backend is text-only today.
 
 ## Security checklist
@@ -81,6 +84,12 @@ Anthropic model; the Anymouse backend is text-only today.
 - Keep the access token and provider credentials out of images and source control.
 - Restrict `VELLUM_ALLOWED_ORIGINS` to the deployed HTTPS origin.
 - Mount only the intended vault directory.
-- Set `VELLUM_AI_EXCLUDE` to comma-separated vault folders that retrieval must ignore.
+- Retrieval reads only `wiki/` by default, so AI context comes from synthesis.
+  `VELLUM_AI_INCLUDE` widens it (`all` for the whole vault) and
+  `VELLUM_AI_EXCLUDE` skips folders inside it (default `raw`).
+- `VELLUM_WRITABLE` lists the folders Vellum may write (default `raw`). Wiki
+  saves become correction notes under `raw/corrections/`, which takes no plain
+  writes; see the README. Device captures, handwriting and Wingman promotions
+  pass the same check.
 - Add `ai: off` to a note's YAML frontmatter to block browser AI actions for that note.
 - Terminate TLS before Vellum and restrict direct access to the service port.

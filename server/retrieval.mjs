@@ -6,18 +6,71 @@ const STOP = new Set(
   "a an and are as at be been but by can do for from had has have how i if in into is it its me my not of on or our so than that the their them then there these they this to up was we were what when where which who why will with you your".split(" "),
 );
 
-export function createRetriever(root = VAULT, env = process.env) {
-  const excluded = (env.VELLUM_AI_EXCLUDE || "")
+// What the chat, inline and /api/context index reads. Answers come from
+// wiki/ (SYNTHESIS), so by default only wiki/ is indexed: not raw/, not the
+// vault-root log and index, not older folders like daily/ or inbox/.
+//
+//   VELLUM_AI_INCLUDE  comma list of top-level folders to index (default
+//                      "wiki"); "all" indexes the whole vault.
+//   VELLUM_AI_EXCLUDE  comma list of folders to skip inside that (default
+//                      "raw"); "none" skips nothing and, with no include set,
+//                      opts out of the wiki-only default.
+//
+// Empty counts as unset, so a compose file passing VELLUM_AI_EXCLUDE= through
+// keeps the default.
+export function aiExcludes(env = process.env) {
+  const value = String(env.VELLUM_AI_EXCLUDE ?? "").trim();
+  if (!value) return ["raw"];
+  if (value.toLowerCase() === "none") return [];
+  return folderList(value);
+}
+
+// null means the whole vault.
+export function aiIncludes(env = process.env) {
+  const value = String(env.VELLUM_AI_INCLUDE ?? "").trim();
+  if (value) return value.toLowerCase() === "all" ? null : folderList(value);
+  if (String(env.VELLUM_AI_EXCLUDE ?? "").trim().toLowerCase() === "none") return null;
+  return ["wiki"];
+}
+
+function folderList(value) {
+  return value
     .split(",")
-    .map((item) => item.trim().replace(/^\/+/, ""))
+    .map((item) => item.trim().replace(/^\/+|\/+$/g, ""))
     .filter(Boolean);
+}
+
+function isExcluded(rel, excluded) {
+  const folded = rel.toLowerCase();
+  return excluded.some((prefix) => {
+    const p = prefix.toLowerCase();
+    return folded === p || folded.startsWith(`${p}/`);
+  });
+}
+
+// Whether a path can hold indexed notes: inside an included folder, or a
+// folder on the way down to one. A file at the vault root is never included
+// unless the whole vault is.
+function isIncluded(rel, included, isDir) {
+  if (!included) return true;
+  const folded = rel.toLowerCase();
+  return included.some((prefix) => {
+    const p = prefix.toLowerCase();
+    if (folded === p || folded.startsWith(`${p}/`)) return true;
+    return isDir && p.startsWith(`${folded}/`);
+  });
+}
+
+export function createRetriever(root = VAULT, env = process.env) {
+  const excluded = aiExcludes(env);
+  const included = aiIncludes(env);
   let cache = [];
   let indexedAt = 0;
 
   return {
     async search(query, options = {}) {
       if (Date.now() - indexedAt > 30_000) {
-        cache = await buildIndex(root, excluded);
+        cache = await buildIndex(root, excluded, included);
         indexedAt = Date.now();
       }
       return rankChunks(cache, query, options);
@@ -28,16 +81,21 @@ export function createRetriever(root = VAULT, env = process.env) {
   };
 }
 
-export async function buildIndex(root, excluded = []) {
+export async function buildIndex(root, excluded = [], included = null) {
   const chunks = [];
   async function walk(dir, relDir = "") {
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (entry.name.startsWith(".")) continue;
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
-      if (excluded.some((prefix) => rel === prefix || rel.startsWith(`${prefix}/`))) continue;
+      if (isExcluded(rel, excluded)) continue;
       const absolute = path.join(dir, entry.name);
-      if (entry.isDirectory()) await walk(absolute, rel);
+      // A top-level directory symlink is a mount point (raw -> ~/Dev/notes is
+      // the real case), so it is walked like a folder. Deeper links are not.
+      const mount = !relDir && entry.isSymbolicLink() && (await fs.stat(absolute).catch(() => null))?.isDirectory();
+      const isDir = entry.isDirectory() || mount;
+      if (!isIncluded(rel, included, isDir)) continue;
+      if (isDir) await walk(absolute, rel);
       else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
         const markdown = await fs.readFile(absolute, "utf8").catch(() => "");
         chunks.push(...chunkMarkdown(rel, markdown));

@@ -92,7 +92,7 @@ Vellum returns one high-signal pending insight at a time:
 
 ```text
 ACTION · HIGH · 91%
-Kyle Edwards · 3h
+Sam Rivers · 3h
 
 Review the DLA proposal in the GUI.
 
@@ -230,12 +230,25 @@ source: remarkable-riddle
 device_id: rm2-paul
 request_id: <idempotency-key>
 captured_at: <timestamp>
-source_image: .vellum/remarkable/<hash>.png
+source_image: raw/remarkable/images/<hash>.png
 status: inbox
 ```
 
-Wingman annotations default to `wingman/inbox/` and retain `wingman_id`, source
+Images live under `raw/` with the notes so the notes repo commits them. Older
+captures cite `.vellum/remarkable/<hash>.png`, which is left in place.
+
+Wingman promotions go to `raw/inbox/wingman/` and retain `wingman_id`, source
 sender, source snippet, decision, and the handwritten annotation image.
+
+Every capture, handwriting note, image and promotion passes the Vellum write
+policy before anything is created: it must sit under `VELLUM_WRITABLE`, and a
+symlink inside `raw/` cannot carry it into `wiki/` or out of the vault. A
+refusal is a 403 to the pad.
+
+A tick on markup over a wiki page files a correction instead of editing the
+page. The decision response then has `result: "correction"` and the note's
+path in `correction`, and the pad should show "Saved as a correction" rather
+than treating `applied: false` as a discard.
 
 ## Riddle changes
 

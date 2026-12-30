@@ -55,6 +55,13 @@
       </aside>
 
       <section id="editor-pane">
+        <div id="page-bar" class="page-bar" hidden>
+          <span id="page-bar-text"></span>
+          <input id="correction-note" type="text" placeholder="Note for the ingest (optional)" />
+          <button id="save-correction" title="Save as a correction (⌘S)">Save correction</button>
+          <button id="unlock-wiki" title="Unlock publishing for this page">Unlock publishing</button>
+          <button id="rename-wiki" title="Rename this page and update every link to it">Rename</button>
+        </div>
         <div id="editor"></div>
         <div id="wingman-panel" class="wingman-panel"></div>
         <div id="dashboard" class="dashboard">
@@ -69,8 +76,9 @@
             </div>
           </div>
           <form id="quick-capture" class="quick-capture">
-            <textarea id="capture-input" rows="3" placeholder="Capture a thought…"></textarea>
+            <textarea id="capture-input" rows="3" placeholder="Capture a thought… ⌘Enter adds to today"></textarea>
             <button type="submit">Add to today</button>
+            <p id="capture-result" class="capture-result muted" hidden></p>
           </form>
           <button id="dash-review" class="review-line">
             <span>Wingman review</span>
@@ -113,6 +121,19 @@
       <button data-command="review">Review signals</button>
       <button data-command="metrics">AI stats</button>
       <button data-command="new">New note</button>
+    </dialog>
+
+    <dialog id="draft-dialog" class="draft-dialog">
+      <form method="dialog">
+        <strong>Your capture isn't saved yet</strong>
+        <p class="muted">The text in the capture box is not in today's note. What should happen to it?</p>
+        <div class="draft-actions">
+          <button value="today" autofocus>Add to today's note</button>
+          <button value="separate">Save as a separate note</button>
+          <button value="discard" class="danger">Discard it</button>
+          <button value="cancel">Stay here</button>
+        </div>
+      </form>
     </dialog>
 
     <dialog id="metrics-dialog" class="metrics-dialog">

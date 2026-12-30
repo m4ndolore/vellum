@@ -7,7 +7,7 @@ import { apiFetch } from "./http";
 
 export interface Insight {
   id: string;
-  type: "QUESTION" | "ACTION" | "ACTIVITY";
+  type: "QUESTION" | "ACTION" | "ACTIVITY" | "OPPORTUNITY";
   content: string;
   sourceSnippet: string;
   sourceSender: string;
@@ -48,7 +48,7 @@ export function getWingmanSummary(): Promise<WingmanSummary> {
 
 let insights: Insight[] = [];
 let filterPriority = "high"; // high | all
-let filterType = "all"; // all | QUESTION | ACTION | ACTIVITY
+let filterType = "all"; // all | QUESTION | ACTION | ACTIVITY | OPPORTUNITY
 let minConfidence = 0.8;
 let search = "";
 let digestMarkdown = "";
@@ -140,7 +140,7 @@ export async function renderWingman(root: HTMLElement, deps: WingmanDeps) {
     digestMarkdown = dig?.content || "";
     digestDate = dig?.generatedAt ? new Date(dig.generatedAt).toLocaleDateString() : "";
   } catch (e) {
-    root.innerHTML = `<div class="wm-error">Wingman unreachable — ${esc((e as Error).message)}<br><span class="muted">Is the WINGMAN_API host up and serving?</span></div>`;
+    root.innerHTML = `<div class="wm-error">Wingman unreachable — ${esc((e as Error).message)}<br><span class="muted">Check that Wingman is running, and that WINGMAN_API and WINGMAN_VELLUM_TOKEN are set on the Vellum server.</span></div>`;
     return;
   }
   paint(root, deps);
@@ -167,6 +167,7 @@ function paint(root: HTMLElement, deps: WingmanDeps) {
         </select>
         <select id="wm-type">
           <option value="all">all types</option>
+          <option value="OPPORTUNITY">requests for help</option>
           <option value="QUESTION">questions</option>
           <option value="ACTION">actions</option>
           <option value="ACTIVITY">activity</option>
@@ -280,7 +281,7 @@ function renderItems(root: HTMLElement, deps: WingmanDeps, items: Insight[]) {
     el.className = `wm-item pri-${insight.priority}`;
     el.innerHTML = `
       <div class="wm-item-top">
-        <span class="wm-badge ${insight.type.toLowerCase()}">${insight.type}</span>
+        <span class="wm-badge ${insight.type.toLowerCase()}">${insight.type === "OPPORTUNITY" ? "HELP REQUEST" : insight.type}</span>
         <span class="wm-conf">${Math.round(insight.confidence * 100)}%</span>
         <span class="wm-sender">${esc(insight.sourceSender)}</span>
         <span class="grow"></span>

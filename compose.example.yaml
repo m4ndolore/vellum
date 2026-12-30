@@ -10,6 +10,6 @@ services:
       CF_AIG_URL: ${CF_AIG_URL}
       CF_AIG_TOKEN: ${CF_AIG_TOKEN}
       CF_AIG_BYOK_ALIAS: ${CF_AIG_BYOK_ALIAS:-anymouse}
-      WINGMAN_API: ${WINGMAN_API:-http://localhost:3033}
+      WINGMAN_API: ${WINGMAN_API:-http://host.containers.internal:3033}
     volumes:
       - ${VELLUM_VAULT_HOST:-./notes}:/data/vault

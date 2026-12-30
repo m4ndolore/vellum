@@ -6,4 +6,6 @@ dist
 .DS_Store
 *.log
 .claude/worktrees/
-.env.gauntlet
+.env.*
+!.env.example
+!.env.*.example

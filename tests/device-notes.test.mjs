@@ -19,34 +19,49 @@ async function vault() {
   return root;
 }
 
-test("listing returns .md files with titles, newest first", async () => {
+test("a shelf lists its own .md files with titles, newest first", async () => {
   const root = await vault();
-  const older = path.join(root, "raw/remarkable/2026/08/30/note.md");
+  const older = path.join(root, "briefs/2026-08-29-daily.md");
+  await fs.writeFile(older, "# Sunday\n");
   await fs.utimes(older, new Date("2026-08-01"), new Date("2026-08-01"));
 
-  const { notes } = await listDeviceNotes(root, {});
+  const { notes } = await listDeviceNotes(root, { prefix: "briefs" });
 
   assert.equal(notes.length, 2);
   assert.equal(notes[0].path, "briefs/2026-08-30-daily.md");
   // The title comes from the first heading, not the filename, and the
   // frontmatter above it must not be mistaken for content.
   assert.equal(notes[0].title, "Monday");
-  assert.equal(notes[1].title, "A capture");
+  assert.equal(notes[1].title, "Sunday");
   // A non-markdown file is not a note.
   assert.ok(!notes.some((n) => n.path.endsWith(".txt")));
 });
 
-test("listing can be scoped to one folder and bounded", async () => {
+test("only the shelf's own notes list — deeper ones stay behind their folders", async () => {
   const root = await vault();
+
+  // The root holds folders and a stray .txt, but no notes of its own: the
+  // drawer shows the shelves, not a recursive flood of every file.
+  const top = await listDeviceNotes(root, {});
+  assert.deepEqual(top.notes, []);
+  assert.equal(top.shelf, 0);
+  // ...while the walk's full count still rides along for older readers.
+  assert.equal(top.total, 2);
 
   const scoped = await listDeviceNotes(root, { prefix: "briefs" });
   assert.equal(scoped.notes.length, 1);
   assert.equal(scoped.notes[0].path, "briefs/2026-08-30-daily.md");
+  assert.equal(scoped.shelf, 1);
+});
 
-  const bounded = await listDeviceNotes(root, { limit: 1 });
+test("the bound trims the shelf but the shelf count says what was left", async () => {
+  const root = await vault();
+  await fs.writeFile(path.join(root, "briefs/2026-08-29-daily.md"), "# Sunday\n");
+
+  const bounded = await listDeviceNotes(root, { prefix: "briefs", limit: 1 });
   assert.equal(bounded.notes.length, 1);
   // The pad shows a bounded page and must be able to say what it left out.
-  assert.equal(bounded.total, 2);
+  assert.equal(bounded.shelf, 2);
 });
 
 test("reading returns body text with frontmatter stripped", async () => {
@@ -133,4 +148,49 @@ test("a missing note is not found, not an escape and not a server error", async 
     () => readDeviceNote(root, "briefs/no-such-note.md"),
     (e) => e.statusCode === 404 && /not found/.test(e.message),
   );
+});
+
+test("the listing names the immediate subfolders, counted and name-sorted", async () => {
+  const root = await vault();
+
+  const top = await listDeviceNotes(root, {});
+  // briefs holds one note, raw one (three levels down); not-markdown.txt
+  // makes no folder appear on its own.
+  assert.deepEqual(top.dirs, [
+    { path: "briefs", name: "briefs", count: 1 },
+    { path: "raw", name: "raw", count: 1 },
+  ]);
+
+  // Scoped, the folders are the prefix's own children — one step at a time.
+  const scoped = await listDeviceNotes(root, { prefix: "raw" });
+  assert.deepEqual(scoped.dirs, [{ path: "raw/remarkable", name: "remarkable", count: 1 }]);
+  const deep = await listDeviceNotes(root, { prefix: "raw/remarkable/2026/08/30" });
+  assert.deepEqual(deep.dirs, []);
+});
+
+test("a folder with nothing readable in it never appears", async () => {
+  const root = await vault();
+  await fs.mkdir(path.join(root, "empty/nested"), { recursive: true });
+  await fs.writeFile(path.join(root, "empty/nested/only.txt"), "not a note");
+
+  const { dirs } = await listDeviceNotes(root, {});
+  assert.ok(!dirs.some((d) => d.name === "empty"), JSON.stringify(dirs));
+});
+
+test("a planted symlink cannot leak even a folder name", async () => {
+  const root = await vault();
+  const outside = await fs.mkdtemp(path.join(os.tmpdir(), "vellum-secret-"));
+  await fs.writeFile(path.join(outside, "secret.md"), "# Secret\n");
+  await fs.symlink(outside, path.join(root, "briefs", "sneak"));
+
+  const { dirs } = await listDeviceNotes(root, { prefix: "briefs" });
+  assert.deepEqual(dirs, []);
+
+  // ...while a top-level symlink is a declared mount and lists like a folder.
+  const mounted = await fs.mkdtemp(path.join(os.tmpdir(), "vellum-mount-"));
+  await fs.writeFile(path.join(mounted, "inbox.md"), "# Inbox\n");
+  await fs.rm(path.join(root, "raw"), { recursive: true, force: true });
+  await fs.symlink(mounted, path.join(root, "raw"));
+  const top = await listDeviceNotes(root, {});
+  assert.ok(top.dirs.some((d) => d.name === "raw" && d.count === 1), JSON.stringify(top.dirs));
 });
