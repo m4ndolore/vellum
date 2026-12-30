@@ -7,14 +7,30 @@
 //   GET  /api/file?path=a/b.md -> { path, content }
 //   PUT  /api/file  { path, content }             -> { path, ok }  (autosave)
 //   POST /api/file  { path }                      -> { path, created }  (new note)
+//   POST /api/wiki/rename { path, to, title?, dryRun? } -> rename summary (server/rename.mjs)
+//
+// Writes follow server/write-policy.mjs: only VELLUM_WRITABLE folders (raw/ by
+// default) are written. A PUT to a wiki page answers 202 with the correction
+// note it wrote instead. Everything else is 403.
 
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
+import {
+  classifyWrite,
+  createWritePolicy,
+  resolveBaseHash,
+  triggerIngest,
+  writeCorrection,
+  WriteRefused,
+} from "./write-policy.mjs";
+import { createRenamer, renameWikiPage } from "./rename.mjs";
 
 const RAW = process.env.VELLUM_VAULT || "~/notes";
 export const VAULT = path.resolve(RAW.startsWith("~") ? RAW.replace(/^~/, os.homedir()) : RAW);
+export const POLICY = createWritePolicy();
+export const RENAMER = createRenamer();
 
 export function contentRevision(content) {
   return crypto.createHash("sha256").update(content).digest("hex");
@@ -128,7 +144,18 @@ export async function handleVault(req, res, urlPath, query, readBody, cors) {
   try {
     if (urlPath === "/api/files" && req.method === "GET") {
       const tree = await readTree(VAULT);
-      return json(res, cors, 200, { root: VAULT, tree });
+      return json(res, cors, 200, {
+        root: VAULT,
+        tree,
+        writable: POLICY.writable,
+        wiki: POLICY.wikiDir,
+        canRename: !!RENAMER.command,
+      });
+    }
+
+    if (urlPath === "/api/wiki/rename" && req.method === "POST") {
+      const body = JSON.parse((await readBody(req)) || "{}");
+      return json(res, cors, 200, await renameWikiPage(VAULT, RENAMER, body));
     }
 
     if (urlPath === "/api/file" && req.method === "GET") {
@@ -148,9 +175,16 @@ export async function handleVault(req, res, urlPath, query, readBody, cors) {
 
     if (urlPath === "/api/file" && (req.method === "PUT" || req.method === "POST")) {
       const body = JSON.parse((await readBody(req)) || "{}");
-      const rel = body.path;
-      assertMd(rel);
-      const abs = resolveLexicallyInVault(rel);
+      // The write policy decides first: a path under a writable root (raw/ by
+      // default) is written as asked; an existing wiki page becomes a
+      // correction note; anything else is refused with 403.
+      const target = await classifyWrite(VAULT, body.path, POLICY, { create: req.method === "POST" });
+      const rel = target.rel;
+      const abs = target.abs;
+      if (target.kind === "wiki") {
+        const result = await saveWikiCorrection(rel, body);
+        return json(res, cors, result.saved === "unchanged" ? 200 : 202, result);
+      }
       await fs.mkdir(path.dirname(abs), { recursive: true });
       await assertRealPathInVault(abs, true);
       if (req.method === "POST") {
@@ -203,9 +237,65 @@ export async function handleVault(req, res, urlPath, query, readBody, cors) {
 
     return false;
   } catch (e) {
-    json(res, cors, 400, { error: String(e?.message || e) });
+    const code = e instanceof WriteRefused ? e.statusCode : 400;
+    const tag = code === 403 ? { code: "read_only" } : code === 428 ? { code: "wiki_read_only" } : {};
+    json(res, cors, code, { error: String(e?.message || e), ...tag });
     return true;
   }
+}
+
+// Saving a wiki page writes a correction note under raw/corrections/ and
+// leaves the page alone. mode: direct comes only from the client's explicit
+// per-page unlock; it also starts the ingest trigger so the correction lands
+// within minutes. A trigger failure is logged and does not fail the save.
+//
+// The client must say which mode it means. A save without a mode comes from a
+// tab still running the old autosaving client; it is refused with 428 so that
+// client shows "save failed" instead of filing a correction on every pause.
+async function saveWikiCorrection(rel, body) {
+  if (body.mode === undefined || body.mode === null || body.mode === "") {
+    throw new WriteRefused("wiki pages are read-only here; reload Vellum to save edits as a correction", 428);
+  }
+  if (body.mode !== "suggest" && body.mode !== "direct") {
+    throw new WriteRefused("mode must be suggest or direct", 400);
+  }
+  const baseHash = resolveBaseHash(body);
+  const proposed = typeof body.content === "string" ? body.content : "";
+  // Nothing changed: the text is the base it was edited from and the page on
+  // disk. No note is written and no ingest starts.
+  const diskHash = contentRevision(await fs.readFile(path.join(VAULT, rel)));
+  if (contentRevision(proposed) === baseHash && baseHash === diskHash) {
+    return { path: rel, ok: true, saved: "unchanged", revision: diskHash, message: "No changes to save" };
+  }
+  const correction = await writeCorrection(VAULT, POLICY, {
+    target: rel,
+    proposed,
+    baseHash,
+    mode: body.mode,
+    note: typeof body.note === "string" ? body.note.slice(0, 4000) : "",
+  });
+  const ingest = correction.mode === "direct"
+    ? await triggerIngest(POLICY, { path: correction.path, target: rel })
+    : "off";
+  const ingestTriggered = ingest === "started" || ingest === "queued";
+  return {
+    path: rel,
+    ok: true,
+    saved: "correction",
+    correction: correction.path,
+    mode: correction.mode,
+    baseHash,
+    baseMatches: correction.baseMatches,
+    ingest,
+    ingestTriggered,
+    // The page itself did not change, so its revision is still the disk hash.
+    revision: correction.diskHash,
+    message: correction.mode !== "direct"
+      ? "Saved as a correction for the next ingest"
+      : ingestTriggered
+        ? "Saved as a direct correction; ingest will apply it"
+        : "Saved as a direct correction for the next ingest",
+  };
 }
 
 // Writes the response and returns true, so callers can `return json(...)` to

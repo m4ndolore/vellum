@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { assertWritableTarget, createWritePolicy } from "./write-policy.mjs";
 
 const MIME_EXTENSIONS = {
   "image/png": "png",
@@ -19,17 +20,24 @@ export function parseHandwriting(body) {
   return { mimeType, image, source, captured, mode };
 }
 
-export async function storeHandwriting(root, parsed, markdown, noteDir = "raw/handwriting") {
-  const safeDir = resolveIn(root, noteDir);
-  const assetDir = resolveIn(root, ".vellum/handwriting-images");
-  await Promise.all([fs.mkdir(safeDir, { recursive: true }), fs.mkdir(assetDir, { recursive: true })]);
-
+export async function storeHandwriting(root, parsed, markdown, noteDir = "raw/handwriting", policy = createWritePolicy()) {
+  const cleanDir = String(noteDir).replace(/^\/+|\/+$/g, "");
+  // Page images live beside their notes under raw/ so they are committed with
+  // them. Older notes cite .vellum/handwriting-images/, which stays readable.
+  const assetDirRelative = `${cleanDir}/images`;
   const stamp = parsed.captured.toISOString().replace(/[:.]/g, "-");
   const slug = parsed.source.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48) || "page";
   const base = `${stamp}-${slug}`;
   const extension = MIME_EXTENSIONS[parsed.mimeType];
-  const assetRelative = `.vellum/handwriting-images/${base}.${extension}`;
-  await fs.writeFile(resolveIn(root, assetRelative), parsed.image, { flag: "wx" });
+  const assetRelative = `${assetDirRelative}/${base}.${extension}`;
+  const relativePath = `${cleanDir}/${base}.md`;
+  // Both files pass the write policy before any folder is made: inside
+  // VELLUM_WRITABLE, and no symlink carries them into wiki/ or out of the vault.
+  // A refusal is a WriteRefused with statusCode 403.
+  const assetPath = await assertWritableTarget(root, assetRelative, policy);
+  const notePath = await assertWritableTarget(root, relativePath, policy);
+  await Promise.all([fs.mkdir(path.dirname(notePath), { recursive: true }), fs.mkdir(path.dirname(assetPath), { recursive: true })]);
+  await fs.writeFile(assetPath, parsed.image, { flag: "wx" });
 
   const cleaned = String(markdown || "")
     .trim()
@@ -45,16 +53,6 @@ export async function storeHandwriting(root, parsed, markdown, noteDir = "raw/ha
     "---",
     "",
   ].join("\n");
-  const relativePath = `${noteDir.replace(/\/$/, "")}/${base}.md`;
-  await fs.writeFile(resolveIn(root, relativePath), `${frontmatter}${cleaned}\n`, { flag: "wx" });
+  await fs.writeFile(notePath, `${frontmatter}${cleaned}\n`, { flag: "wx" });
   return { path: relativePath, sourceImage: assetRelative };
-}
-
-function resolveIn(root, relative) {
-  const absoluteRoot = path.resolve(root);
-  const absolute = path.resolve(absoluteRoot, relative);
-  if (absolute !== absoluteRoot && !absolute.startsWith(absoluteRoot + path.sep)) {
-    throw new Error("handwriting path escapes vault");
-  }
-  return absolute;
 }

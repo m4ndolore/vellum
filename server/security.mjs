@@ -44,6 +44,17 @@ export function authorized(req, config) {
   return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
 }
 
+// The edge gates by path prefix: Access bypasses /v1/* and /api/device/v1/*
+// for the tablet. Node's URL parser resolves dot segments, so
+// "/v1/%2e%2e/api/files" would reach /api/files after the edge matched it as a
+// bypassed path. A raw path with a dot segment (literal or percent-encoded),
+// an encoded slash, or a backslash is refused before routing.
+export function rawPathSafe(rawUrl = "/") {
+  const path = rawUrl.split(/[?#]/)[0];
+  if (/%2f|%5c|\\/i.test(path)) return false;
+  return !path.split("/").some((segment) => /^(?:\.|%2e){1,2}$/i.test(segment));
+}
+
 export function authorizedDevice(req, config) {
   if (!config.deviceToken) return false;
   const header = req.headers.authorization || "";

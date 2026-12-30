@@ -1,9 +1,13 @@
-// Wingman proxy — surfaces an external Signal-insight pipeline inside Vellum.
-// Wingman serves a live REST API (set WINGMAN_API to its base URL); we proxy
-// it so the browser avoids CORS and
-// the host is configured in one place. Read-only for now (review/triage); the
-// Filtering remains client-side, while acknowledge/dismiss writes are passed
-// through to the source system. Snoozes are Vellum-local review state.
+// Wingman proxy — surfaces Wingman's Signal-insight pipeline inside Vellum.
+// Wingman serves a REST API on the same host as Vellum (WINGMAN_API, default
+// http://127.0.0.1:3033); we proxy it so the browser avoids CORS and the host
+// and credential are configured in one place. Filtering remains client-side,
+// while acknowledge/dismiss writes are passed through to the source system.
+// Snoozes are Vellum-local review state.
+//
+// Wingman refuses requests without a credential. WINGMAN_VELLUM_TOKEN is the
+// shared secret it accepts from Vellum, for these five requests only: list
+// insights, status, latest digest, acknowledge, dismiss.
 //
 //   GET /api/wingman/status    -> { scheduler, ollama }
 //   GET /api/wingman/insights  -> [ {id, type, content, sourceSender, snippet,
@@ -14,7 +18,28 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { VAULT } from "./vault.mjs";
 
-const BASE = (process.env.WINGMAN_API || "http://localhost:3033").replace(/\/$/, "");
+const BASE = (process.env.WINGMAN_API || "http://127.0.0.1:3033").replace(/\/$/, "");
+const TOKEN = (process.env.WINGMAN_VELLUM_TOKEN || "").trim();
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+// The token is a bearer secret, so it is sent only where the network cannot
+// read it: a loopback address or https. Any other address gets no header.
+export function wingmanAuthHeaders(base, token) {
+  const secret = (token || "").trim();
+  if (!secret) return {};
+  let url;
+  try {
+    url = new URL(base);
+  } catch {
+    return {};
+  }
+  const safe = url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname));
+  return safe ? { Authorization: `Bearer ${secret}` } : {};
+}
+
+if (TOKEN && !wingmanAuthHeaders(BASE, TOKEN).Authorization) {
+  console.error(`wingman: WINGMAN_VELLUM_TOKEN is not sent to ${BASE}; use a loopback or https WINGMAN_API`);
+}
 const REVIEW_STATE = path.join(VAULT, ".vellum", "wingman-review.json");
 
 const ROUTES = {
@@ -22,6 +47,17 @@ const ROUTES = {
   "/api/wingman/insights": "/api/advisor/insights",
   "/api/wingman/digest": "/api/advisor/digests/latest",
 };
+
+// The upstream path for one insight. encodeURIComponent leaves "." and ".."
+// alone and fetch would then resolve them as path segments, so those ids are
+// refused.
+export function insightPath(id, suffix = "") {
+  const value = String(id ?? "");
+  if (!value || value === "." || value === "..") {
+    throw Object.assign(new Error("invalid insight id"), { statusCode: 400 });
+  }
+  return `/api/advisor/insights/${encodeURIComponent(value)}${suffix}`;
+}
 
 export async function listReviewableInsights() {
   const result = await upstreamRequest("/api/advisor/insights", "GET");
@@ -59,7 +95,7 @@ export async function decideInsight(id, decision, until) {
   }
   const method = decision === "dismiss" ? "DELETE" : "POST";
   const suffix = decision === "dismiss" ? "" : "/acknowledge";
-  const result = await upstreamRequest(`/api/advisor/insights/${encodeURIComponent(id)}${suffix}`, method);
+  const result = await upstreamRequest(insightPath(id, suffix), method);
   if (!result.ok) throw new Error(`wingman ${result.status}: ${result.text.slice(0, 200)}`);
   await clearSnooze(id);
   return { ok: true, decision };
@@ -98,7 +134,7 @@ export async function handleWingman(req, res, route, cors, readBody) {
       return json(res, cors, 200, { ok: true, until: state[id] });
     }
     try {
-      const result = await upstreamRequest(`/api/advisor/insights/${encodeURIComponent(id)}/acknowledge`, "POST");
+      const result = await upstreamRequest(insightPath(id, "/acknowledge"), "POST");
       if (result.ok) await clearSnooze(id);
       return proxyResult(res, cors, result);
     } catch (error) {
@@ -110,7 +146,7 @@ export async function handleWingman(req, res, route, cors, readBody) {
   if (dismiss && req.method === "DELETE") {
     const id = decodeURIComponent(dismiss[1]);
     try {
-      const result = await upstreamRequest(`/api/advisor/insights/${encodeURIComponent(id)}`, "DELETE");
+      const result = await upstreamRequest(insightPath(id), "DELETE");
       if (result.ok) await clearSnooze(id);
       return proxyResult(res, cors, result);
     } catch (error) {
@@ -130,9 +166,13 @@ export async function handleWingman(req, res, route, cors, readBody) {
   return true;
 }
 
-async function upstreamRequest(upstreamPath, method) {
-  const response = await fetch(`${BASE}${upstreamPath}`, {
+export async function upstreamRequest(upstreamPath, method, { base = BASE, token = TOKEN } = {}) {
+  const response = await fetch(`${base}${upstreamPath}`, {
     method,
+    headers: wingmanAuthHeaders(base, token),
+    // Wingman never redirects these requests. Refusing one keeps the bearer
+    // from following it anywhere.
+    redirect: "error",
     signal: AbortSignal.timeout(8000),
   });
   return { ok: response.ok, status: response.status, text: await response.text() };
@@ -149,6 +189,7 @@ function proxyResult(res, cors, result) {
 }
 
 function unavailable(res, cors, error) {
+  if (error?.statusCode === 400) return json(res, cors, 400, { error: error.message });
   return json(res, cors, 502, {
     error: `wingman unreachable at ${BASE}: ${String(error?.message || error)}`,
   });

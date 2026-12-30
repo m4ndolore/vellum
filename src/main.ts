@@ -1,5 +1,5 @@
 import { EditorView, keymap } from "@codemirror/view";
-import { EditorState, Prec } from "@codemirror/state";
+import { Compartment, EditorState, Prec } from "@codemirror/state";
 import { basicSetup } from "codemirror";
 import {
   suggest,
@@ -10,7 +10,18 @@ import {
   type ChatMsg,
   type VaultContext,
 } from "./ai";
-import { listFiles, readFile, saveFile, createFile, ChangedOnDiskError, type TreeNode } from "./vault";
+import {
+  listFiles,
+  readFile,
+  saveFile,
+  createFile,
+  saveWikiCorrection,
+  renameWikiPage,
+  ChangedOnDiskError,
+  type TreeNode,
+} from "./vault";
+import { fileStem, folderOf, renamePlanText, slugForTitle, wikiTitle } from "./rename";
+import { isWikiPath, pageModeFor, writablePath, type PageMode } from "./page-mode";
 import {
   suggestionField,
   suggestionKeymap,
@@ -26,6 +37,7 @@ import { renderWingman, getWingmanSummary } from "./wingman";
 import { setAccessToken } from "./http";
 import { markdownView, noteTitleFromPath, setNoteTitle, vellumMarkdown } from "./markdown-view";
 import { clearMetrics, metricSummary, recordMetric } from "./metrics";
+import { appendCapture, isSubmitKey, separateCaptureNote, separateCapturePath } from "./capture";
 
 const LAST_OPEN = "vellum.lastOpen";
 const RECENT = "vellum.recent";
@@ -60,8 +72,30 @@ let loading = false; // suppress autosave while we load a file into the editor
 let editVersion = 0;
 let savedVersion = 0;
 
+// Write rules for the open page, from /api/files. A wiki page holds its edits
+// until the writer saves them as a correction; directUnlocked is the per-page
+// "Edit wiki directly" choice and resets whenever another page opens.
+let writableRoots: string[] = ["raw"];
+let wikiDir = "wiki";
+let currentMode: PageMode = "writable";
+let wikiDirty = false;
+let wikiBaseText = ""; // the wiki page as loaded, to put back after leaving it
+let directUnlocked = false;
+let canRename = false; // the server has VELLUM_RENAME_CMD
+const readOnlyConf = new Compartment();
+
 const askInline = Prec.high(
-  keymap.of([{ key: "Mod-Enter", run: (v) => (triggerInlineSuggestion(v), true) }]),
+  keymap.of([
+    { key: "Mod-Enter", run: (v) => (triggerInlineSuggestion(v), true) },
+    {
+      key: "Mod-s",
+      run: () => {
+        if (currentMode === "wiki") saveCorrection(directUnlocked);
+        else if (currentMode === "writable") flushCurrentSave();
+        return true;
+      },
+    },
+  ]),
 );
 
 const view = new EditorView({
@@ -77,12 +111,14 @@ const view = new EditorView({
       suggestionKeymap,
       ghost,
       askInline,
+      readOnlyConf.of(EditorState.readOnly.of(false)),
       EditorView.updateListener.of((u) => {
         if (loading || !currentPath) return;
         const beforeSuggestion = pendingSuggestion(u.startState);
         const afterSuggestion = pendingSuggestion(u.state);
         if ((u.docChanged && !afterSuggestion) || (beforeSuggestion && !afterSuggestion)) {
-          scheduleSave();
+          if (currentMode === "writable") scheduleSave();
+          else if (currentMode === "wiki") markWikiDirty();
         }
         if (u.docChanged) {
           cancelGhost(); // typing invalidates any in-flight/shown ghost
@@ -173,17 +209,202 @@ function scheduleSaveWithoutEdit() {
   saveTimer = window.setTimeout(() => doSave(path), 100);
 }
 
-async function flushCurrentSave() {
+// Returns false when the page must stay open: a wiki correction the writer
+// chose to keep failed to save, so leaving would lose it.
+async function flushCurrentSave(): Promise<boolean> {
   clearTimeout(saveTimer);
-  if (currentPath && savedVersion < editVersion) await doSave(currentPath);
+  if (currentPath && currentMode === "wiki") {
+    // Leaving a wiki page with unsaved edits: offer the correction, never a
+    // direct one. Direct needs the button press on the page itself.
+    if (wikiDirty) {
+      const keep = confirm(
+        `Save your edits to "${currentPath}" as a correction for the next ingest?\n\n` +
+          `OK = save the correction (the wiki page itself is not changed).\nCancel = discard these edits.`,
+      );
+      if (keep && !(await saveCorrection(false))) {
+        alert(`The correction for "${currentPath}" did not save. Your edits are still on the page; try Save correction again.`);
+        return false;
+      }
+      wikiDirty = false;
+    }
+    // Saved or discarded, the edits are no longer this page: put the wiki
+    // text back, so reopening it shows the page as it is.
+    revertWikiText();
+    return true;
+  }
+  if (currentPath && currentMode === "writable" && savedVersion < editVersion) await doSave(currentPath);
+  return true;
 }
 
-async function settleEditor() {
+function revertWikiText() {
+  if (acceptedDocument(view.state) === wikiBaseText) return;
+  loading = true;
+  try {
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: wikiBaseText } });
+  } finally {
+    loading = false;
+  }
+}
+
+// Closing or reloading the tab skips the in-app prompts, so the browser asks:
+// for an unsaved wiki correction, and for text left in the capture box.
+window.addEventListener("beforeunload", (event) => {
+  if ((currentMode === "wiki" && wikiDirty) || captureInput.value.trim()) event.preventDefault();
+});
+
+// ---- wiki pages: corrections instead of writes ----
+const pageBar = document.getElementById("page-bar")!;
+const pageBarText = document.getElementById("page-bar-text")!;
+const correctionNote = document.getElementById("correction-note") as HTMLInputElement;
+const saveCorrectionBtn = document.getElementById("save-correction") as HTMLButtonElement;
+const unlockWikiBtn = document.getElementById("unlock-wiki") as HTMLButtonElement;
+const renameWikiBtn = document.getElementById("rename-wiki") as HTMLButtonElement;
+
+function markWikiDirty() {
+  wikiDirty = true;
+  setStatus(directUnlocked ? "unsaved · ⌘S publishes" : "unsaved correction · ⌘S to save");
+}
+
+function renderPageBar(message?: string) {
+  docPathEl.dataset.mode = currentMode;
+  const show = !!currentPath && currentMode !== "writable" && editorParent.style.display !== "none";
+  pageBar.hidden = !show;
+  pageBar.classList.toggle("direct", currentMode === "wiki" && directUnlocked);
+  const wikiControls = currentMode === "wiki";
+  correctionNote.hidden = !wikiControls;
+  saveCorrectionBtn.hidden = !wikiControls;
+  unlockWikiBtn.hidden = !wikiControls;
+  renameWikiBtn.hidden = !wikiControls || !canRename;
+  if (currentMode === "readonly") {
+    pageBarText.textContent = `Read-only. Vellum writes notes only under ${writableRoots.map((r) => `${r}/`).join(", ")}.`;
+    return;
+  }
+  saveCorrectionBtn.textContent = directUnlocked ? "Publish" : "Save correction";
+  saveCorrectionBtn.title = directUnlocked ? "Publish this page (⌘S)" : "Save as a correction (⌘S)";
+  unlockWikiBtn.textContent = directUnlocked ? "Back to correction" : "Unlock publishing";
+  pageBarText.textContent = message || (directUnlocked
+    ? "Publishing is unlocked for this page. Publish sends your text to ingest, which rewrites the page within minutes; gbrain and Anymouse update after."
+    : "Wiki page, written by ingest. Saving files a correction for the next ingest; the page is not changed here.");
+}
+
+// Returns true when the edits are safe (saved, or nothing to save).
+async function saveCorrection(direct: boolean): Promise<boolean> {
+  if (!currentPath || currentMode !== "wiki") return true;
+  if (!wikiDirty && acceptedDocument(view.state) === wikiBaseText) {
+    setStatus("No changes to save");
+    return true;
+  }
+  // Direct only when this page was explicitly unlocked.
+  const mode = direct && directUnlocked ? "direct" : "suggest";
+  const path = currentPath;
+  const content = acceptedDocument(view.state);
+  setStatus("saving correction…", true);
+  try {
+    const result = await saveWikiCorrection(path, content, currentRevision, mode, correctionNote.value.trim());
+    if (path !== currentPath) return true;
+    wikiDirty = false;
+    if (result.saved === "unchanged") {
+      setStatus("No changes to save");
+      return true;
+    }
+    correctionNote.value = "";
+    const stale = result.baseMatches ? "" : " The page changed on disk since you opened it; the correction records both versions.";
+    if (mode === "direct") {
+      setStatus(result.ingestTriggered
+        ? "Published: ingest is applying it now; gbrain and Anymouse update after"
+        : "Published: the next ingest applies it");
+    } else {
+      setStatus("Saved as a correction for the next ingest");
+    }
+    renderPageBar(`Saved to ${result.correction}.${stale}`);
+    return true;
+  } catch (e) {
+    setStatus(`correction failed: ${(e as Error).message}`);
+    return false;
+  }
+}
+
+saveCorrectionBtn.addEventListener("click", () => saveCorrection(directUnlocked));
+unlockWikiBtn.addEventListener("click", () => {
+  if (directUnlocked) {
+    directUnlocked = false;
+    renderPageBar();
+    return;
+  }
+  const ok = confirm(
+    `Unlock publishing for "${currentPath}"?\n\n` +
+      `Publish sends your text to ingest as a direct correction. Ingest rewrites this wiki page from it within minutes, ` +
+      `and gbrain and Anymouse update after that. This applies to this page only.`,
+  );
+  if (!ok) return;
+  directUnlocked = true;
+  renderPageBar();
+});
+
+// Rename the open wiki page: ask for a title and file name, show the server's
+// dry run, then rename. The knowledge base commits it right away; the vault's
+// wiki/ is the hub checkout, already current when the call returns.
+async function renamePage() {
+  if (!currentPath || currentMode !== "wiki") return;
+  if (wikiDirty) {
+    alert("Save or discard your edits to this page before renaming it.");
+    return;
+  }
+  const from = currentPath;
+  const oldTitle = wikiTitle(wikiBaseText) || fileStem(from);
+  const title = prompt(`New title for "${oldTitle}":`, oldTitle);
+  if (title === null) return;
+  const newTitle = title.trim() || oldTitle;
+  const suggested = newTitle === oldTitle ? fileStem(from) : slugForTitle(newTitle) || fileStem(from);
+  const to = prompt(`File name (in ${folderOf(from)}/, or a path under ${wikiDir}/):`, suggested);
+  if (to === null || !to.trim()) return;
+  const request = { path: from, to: to.trim(), title: newTitle !== oldTitle ? newTitle : undefined };
+  setStatus("checking the rename…", true);
+  let plan;
+  try {
+    plan = await renameWikiPage({ ...request, dryRun: true });
+  } catch (e) {
+    setStatus(`rename refused: ${(e as Error).message}`);
+    alert(`Rename refused: ${(e as Error).message}`);
+    return;
+  }
+  if (!confirm(renamePlanText(plan, oldTitle, newTitle))) {
+    setStatus("Rename cancelled");
+    return;
+  }
+  setStatus("renaming…", true);
+  try {
+    const result = await renameWikiPage(request);
+    await refreshTree();
+    await openFile(result.to);
+    const commit = result.commit ? ` (${result.commit})` : "";
+    setStatus(result.pushed
+      ? `Renamed to ${result.to}${commit}; gbrain and Anymouse update in a few minutes`
+      : `Renamed to ${result.to}${commit}; the push is pending and retries on the next knowledge-base commit`);
+  } catch (e) {
+    setStatus(`rename failed: ${(e as Error).message}`);
+    alert(`Rename failed: ${(e as Error).message}`);
+  }
+}
+renameWikiBtn.addEventListener("click", () => renamePage());
+
+function applyPageMode(path: string) {
+  currentMode = pageModeFor(path, writableRoots, wikiDir);
+  directUnlocked = false;
+  wikiDirty = false;
+  wikiBaseText = currentMode === "wiki" ? acceptedDocument(view.state) : "";
+  correctionNote.value = "";
+  view.dispatch({ effects: readOnlyConf.reconfigure(EditorState.readOnly.of(currentMode === "readonly")) });
+  renderPageBar();
+}
+
+// False when the open page must stay (a wiki correction failed to save).
+async function settleEditor(): Promise<boolean> {
   suggestionAbort?.abort();
   suggestionAbort = null;
   if (pendingSuggestion(view.state)) rejectSuggestion(view);
   cancelGhost();
-  await flushCurrentSave();
+  return flushCurrentSave();
 }
 
 // ---- ghost text (inline auto-suggestion as you pause) ----
@@ -204,7 +425,7 @@ function scheduleGhost() {
 }
 
 async function fetchGhost() {
-  if (!ghostOn || !canUseAI() || busy || !currentPath || !view.hasFocus) return;
+  if (!ghostOn || !canUseAI() || busy || !currentPath || !view.hasFocus || currentMode === "readonly") return;
   const sel = view.state.selection.main;
   if (!sel.empty || pendingSuggestion(view.state) || pendingGhost(view.state)) return;
   const at = sel.head;
@@ -314,6 +535,7 @@ function showView(v: View) {
   editorParent.style.display = v === "editor" ? "block" : "none";
   dashboard.style.display = v === "dashboard" ? "block" : "none";
   wingmanPanel.style.display = v === "wingman" ? "block" : "none";
+  renderPageBar();
 }
 function showDashboard(show: boolean) {
   showView(show ? "dashboard" : "editor");
@@ -321,7 +543,8 @@ function showDashboard(show: boolean) {
 }
 
 // Wingman panel: review Signal insights; pull the digest onto a real note.
-async function openDigestAsNote(path: string, markdown: string) {
+async function openDigestAsNote(wantedPath: string, markdown: string) {
+  const path = writablePath(wantedPath, writableRoots);
   try {
     await createFile(path).catch((e) => {
       if (!String(e).includes("exists")) throw e;
@@ -334,14 +557,14 @@ async function openDigestAsNote(path: string, markdown: string) {
   }
 }
 async function openWingman() {
-  await settleEditor();
+  if (!(await settleEditor())) return;
   showView("wingman");
   renderWingman(wingmanPanel, { openAsNote: openDigestAsNote });
 }
 document.getElementById("toggle-wingman")!.addEventListener("click", openWingman);
 document.getElementById("dash-review")!.addEventListener("click", openWingman);
 async function openHome() {
-  await settleEditor();
+  if (!(await settleEditor())) return;
   showDashboard(true);
 }
 document.getElementById("show-home")!.addEventListener("click", openHome);
@@ -353,7 +576,7 @@ async function openFile(path: string) {
     return;
   }
   const request = ++openRequest;
-  await settleEditor();
+  if (!(await settleEditor())) return;
   if (request !== openRequest) return;
   loading = true;
   try {
@@ -368,6 +591,7 @@ async function openFile(path: string) {
     editVersion = 0;
     savedVersion = 0;
     docPathEl.textContent = path;
+    applyPageMode(path);
     localStorage.setItem(LAST_OPEN, path);
     pushRecent(path);
     showDashboard(false);
@@ -484,8 +708,14 @@ treeFilter.addEventListener("input", renderVault);
 
 async function refreshTree() {
   try {
-    const { root, tree } = await listFiles();
+    const { root, tree, writable, wiki, canRename: rename } = await listFiles();
     treeData = tree;
+    if (Array.isArray(writable) && writable.length) writableRoots = writable;
+    if (wiki) wikiDir = wiki;
+    if (canRename !== !!rename) {
+      canRename = !!rename;
+      renderPageBar();
+    }
     vaultRootEl.textContent = root;
     renderVault();
     return tree;
@@ -496,9 +726,15 @@ async function refreshTree() {
 }
 
 async function newNote() {
-  let name = prompt("New note path (e.g. merge-combinator/idea.md):", "untitled.md");
+  const root = writableRoots[0] || "raw";
+  let name = prompt(`New note path (e.g. ${root}/merge-combinator/idea.md):`, `${root}/untitled.md`);
   if (!name) return;
   if (!name.toLowerCase().endsWith(".md")) name += ".md";
+  if (isWikiPath(name, wikiDir)) {
+    setStatus(`Wiki pages are created by ingest. Write a note under ${root}/ instead.`);
+    return;
+  }
+  name = writablePath(name, writableRoots, wikiDir);
   try {
     await createFile(name);
     await refreshTree();
@@ -515,6 +751,8 @@ const dashDay = document.getElementById("dash-day")!;
 const dashSignalCount = document.getElementById("dash-signal-count")!;
 const captureForm = document.getElementById("quick-capture") as HTMLFormElement;
 const captureInput = document.getElementById("capture-input") as HTMLTextAreaElement;
+const captureResult = document.getElementById("capture-result")!;
+const draftDialog = document.getElementById("draft-dialog") as HTMLDialogElement;
 
 function localDay(date = new Date()): string {
   const year = date.getFullYear();
@@ -523,7 +761,7 @@ function localDay(date = new Date()): string {
   return `${year}-${month}-${day}`;
 }
 function todayPath(): string {
-  return `daily/${localDay()}.md`;
+  return writablePath(`daily/${localDay()}.md`, writableRoots);
 }
 function todayTemplate(): string {
   return `---\ntype: daily\ndate: ${localDay()}\n---\n\n# ${new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric", year: "numeric" })}\n\n## Captures\n\n`;
@@ -536,16 +774,19 @@ async function ensureToday() {
   return path;
 }
 async function openToday() {
+  if (!(await settleCaptureDraft())) return;
   const path = await ensureToday();
   await refreshTree();
   await openFile(path);
 }
-async function addCapture(text: string) {
+function captureTime(): string {
+  return new Date().toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+}
+async function addCapture(text: string): Promise<string> {
   const path = await ensureToday();
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const note = await readFile(path);
-    const time = new Date().toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-    const content = `${note.content.replace(/\s*$/, "")}\n- ${time} — ${text.replace(/\n/g, "\n  ")}\n`;
+    const content = appendCapture(note.content, text, captureTime());
     try {
       const saved = await saveFile(path, content, note.revision);
       if (currentPath === path) {
@@ -557,10 +798,81 @@ async function addCapture(text: string) {
         savedVersion = 0;
       }
       await refreshTree();
-      return;
+      return path;
     } catch (error) {
       if (!(error instanceof ChangedOnDiskError) || attempt === 1) throw error;
     }
+  }
+  throw new Error(`could not add to ${path}`);
+}
+// Saves a capture as its own note under inbox/. A name already taken gets a
+// numeric suffix rather than overwriting the earlier note.
+async function saveCaptureSeparately(text: string): Promise<string> {
+  const base = writablePath(separateCapturePath(text, localDay(), new Date()), writableRoots);
+  const content = separateCaptureNote(text, localDay());
+  for (let n = 1; n <= 20; n += 1) {
+    const path = n === 1 ? base : base.replace(/\.md$/, `-${n}.md`);
+    try {
+      await createFile(path, content);
+      await refreshTree();
+      return path;
+    } catch (error) {
+      if (!String(error).includes("exists")) throw error;
+    }
+  }
+  throw new Error(`${base} and its numbered names are all taken`);
+}
+// Says where the capture went, next to the box, with a link to the note.
+function showCaptureResult(message: string, path?: string) {
+  captureResult.replaceChildren(message);
+  if (path) {
+    const link = document.createElement("a");
+    link.href = "#";
+    link.textContent = path;
+    link.addEventListener("click", (event) => {
+      event.preventDefault();
+      openFile(path);
+    });
+    captureResult.append(" ", link);
+  }
+  captureResult.hidden = false;
+}
+async function submitCapture(text: string) {
+  const path = await addCapture(text);
+  captureInput.value = "";
+  setStatus("captured");
+  showCaptureResult(`Added at ${captureTime()} to`, path);
+}
+// Text left in the capture box is not in any note yet. Before opening today's
+// note, ask what to do with it. Returns false when the writer chose to stay.
+async function settleCaptureDraft(): Promise<boolean> {
+  const text = captureInput.value.trim();
+  if (!text) return true;
+  draftDialog.returnValue = "";
+  draftDialog.showModal();
+  const choice = await new Promise<string>((resolve) =>
+    draftDialog.addEventListener("close", () => resolve(draftDialog.returnValue), { once: true }),
+  );
+  try {
+    if (choice === "today") {
+      await submitCapture(text);
+    } else if (choice === "separate") {
+      const path = await saveCaptureSeparately(text);
+      captureInput.value = "";
+      setStatus("saved");
+      showCaptureResult("Saved as", path);
+    } else if (choice === "discard") {
+      captureInput.value = "";
+      captureResult.hidden = true;
+    } else {
+      captureInput.focus();
+      return false;
+    }
+    return true;
+  } catch (error) {
+    setStatus(`capture failed: ${(error as Error).message}`);
+    showCaptureResult(`Not saved: ${(error as Error).message}. Your text is still in the box.`);
+    return false;
   }
 }
 async function refreshHome() {
@@ -582,15 +894,20 @@ captureForm.addEventListener("submit", async (event) => {
   if (!text) return;
   captureInput.disabled = true;
   try {
-    await addCapture(text);
-    captureInput.value = "";
-    setStatus("captured");
+    await submitCapture(text);
   } catch (error) {
     setStatus(`capture failed: ${(error as Error).message}`);
+    showCaptureResult(`Not saved: ${(error as Error).message}. Your text is still in the box.`);
   } finally {
     captureInput.disabled = false;
     captureInput.focus();
   }
+});
+
+captureInput.addEventListener("keydown", (event) => {
+  if (!isSubmitKey(event)) return;
+  event.preventDefault();
+  captureForm.requestSubmit();
 });
 
 // Command menu (⌘K / Ctrl-K) keeps frequent actions keyboard-reachable.
@@ -668,6 +985,10 @@ async function triggerInlineSuggestion(v: EditorView) {
   if (busy) return;
   if (!currentPath) {
     setStatus("open or create a note first");
+    return;
+  }
+  if (currentMode === "readonly") {
+    setStatus("read-only note");
     return;
   }
   if (!canUseAI()) {
